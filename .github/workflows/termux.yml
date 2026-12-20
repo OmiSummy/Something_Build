@@ -24,6 +24,6 @@ jobs:
         ./gradlew assembleDebug
     - uses: actions/upload-artifact@v7
       with:
-        name: my-artifact
+        name: termux
         path: |
           ./termux-app/app/build/outputs/apk/debug
