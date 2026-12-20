@@ -20,6 +20,7 @@ jobs:
         sed -i '/signingConfig signingConfigs\.debug/i\            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"' app/build.gradle
         sed -i '/signingConfig signingConfigs\.debug/i\            debuggable false' app/build.gradle
         sed -n '/buildTypes {/,/^    }/p' app/build.gradle
+        ./gradlew downloadBootstraps
         ./gradlew assembleDebug
     - uses: actions/upload-artifact@v7
       with:
