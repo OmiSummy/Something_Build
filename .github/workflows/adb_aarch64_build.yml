@@ -1,0 +1,309 @@
+name: Build static aarch64 adb
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-adb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Install host dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config patch \
+            curl xz-utils unzip file python3
+
+      - name: Detect Android NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Android SDK: $SDK"
+
+          NDK_DIR=""
+          if [ -d "$SDK/ndk" ]; then
+            echo "Installed NDKs:"
+            find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d -printf '  %f\n' | sort -V
+
+            # 优先选择 30.* 中版本号最高的
+            VER="$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d -name '30.*' -printf '%f\n' | sort -V | tail -n1)"
+            if [ -n "$VER" ]; then
+              NDK_DIR="$SDK/ndk/$VER"
+            else
+              # 没有 30.* 时回退到最新已安装版本
+              VER="$(find "$SDK/ndk" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V | tail -n1)"
+              if [ -n "$VER" ]; then
+                NDK_DIR="$SDK/ndk/$VER"
+              fi
+            fi
+          fi
+
+          # 兼容手动指定或旧的 ndk-bundle
+          if [ -z "$NDK_DIR" ] && [ -d "${ANDROID_NDK_HOME:-}" ]; then
+            NDK_DIR="$ANDROID_NDK_HOME"
+          fi
+          if [ -z "$NDK_DIR" ] && [ -d "$SDK/ndk-bundle" ]; then
+            NDK_DIR="$SDK/ndk-bundle"
+          fi
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            echo "::error::未找到可用的 Android NDK"
+            exit 1
+          fi
+
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
+          cat "$NDK_DIR/source.properties" 2>/dev/null || true
+
+      - name: Build static aarch64 adb
+        shell: bash
+        run: |
+          cat > build-adb-android.sh <<'BUILD_SCRIPT_EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          : "${ANDROID_NDK_HOME:?请先设置 ANDROID_NDK_HOME}"
+
+          WORK="${WORK:-${RUNNER_TEMP:-$HOME}/adb-static-android}"
+          API="${API:-24}"
+
+          VER=37.0.1
+          PB_VER=36.2
+          ABSL_VER=20260817.0
+          ZLIB_VER=1.4
+          BROTLI_VER=1.2.1
+          LZ4_VER=1.11.1
+          ZSTD_VER=1.6.0
+
+          NDK="$ANDROID_NDK_HOME"
+          PREFIX="$WORK/sysroot"
+          SRC="$WORK/src"
+          BUILD="$WORK/build"
+          TOOLS="$WORK/tools"
+          PATCHES="$WORK/termux-packages/packages/android-tools"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          rm -rf "$PREFIX" "$BUILD"
+          mkdir -p "$SRC" "$BUILD" "$TOOLS" "$PREFIX"
+
+          export PATH="$TOOLS/protoc-$PB_VER/bin:$PATH"
+          export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/share/pkgconfig"
+          unset PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR 2>/dev/null || true
+
+          # gtest 桩：libziparchive 只需要 FRIEND_TEST 宏
+          mkdir -p "$PREFIX/include/gtest"
+          cat > "$PREFIX/include/gtest/gtest_prod.h" <<'GTEST'
+          #ifndef GTEST_INCLUDE_GTEST_GTEST_PROD_H_
+          #define GTEST_INCLUDE_GTEST_GTEST_PROD_H_
+          #define FRIEND_TEST(test_case_name, test_name) \
+            friend class test_case_name##_##test_name##_Test
+          #endif
+          GTEST
+
+          cat > "$TOOLS/android-aarch64.cmake" <<TOOLCHAIN
+          set(ANDROID_ABI arm64-v8a CACHE STRING "" FORCE)
+          set(ANDROID_PLATFORM android-$API CACHE STRING "" FORCE)
+          set(ANDROID_STL c++_static CACHE STRING "" FORCE)
+          include("$NDK/build/cmake/android.toolchain.cmake")
+          list(APPEND CMAKE_FIND_ROOT_PATH "$PREFIX")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          TOOLCHAIN
+
+          COMMON=(
+            -G Ninja
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLS/android-aarch64.cmake"
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_INSTALL_PREFIX="$PREFIX"
+            -DCMAKE_PREFIX_PATH="$PREFIX"
+            -DBUILD_SHARED_LIBS=OFF
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DCMAKE_C_FLAGS="-I$PREFIX/include"
+            -DCMAKE_CXX_FLAGS="-I$PREFIX/include"
+            -DCMAKE_EXE_LINKER_FLAGS="-L$PREFIX/lib"
+            -DCMAKE_SHARED_LINKER_FLAGS="-L$PREFIX/lib"
+            -DCMAKE_MODULE_LINKER_FLAGS="-L$PREFIX/lib"
+          )
+
+          fetch() { [ -f "$2" ] || curl -fL --retry 3 -o "$2" "$1"; }
+
+          # ---- 下载源码和 host protoc ----
+          cd "$SRC"
+
+          fetch "https://github.com/nmeum/android-tools/releases/download/$VER/android-tools-$VER.tar.xz" "android-tools-$VER.tar.xz"
+          fetch "https://github.com/madler/zlib/releases/download/v$ZLIB_VER/zlib-$ZLIB_VER.tar.xz" "zlib-$ZLIB_VER.tar.xz"
+          fetch "https://github.com/google/brotli/archive/refs/tags/v$BROTLI_VER.tar.gz" "brotli-$BROTLI_VER.tar.gz"
+          fetch "https://github.com/lz4/lz4/archive/refs/tags/v$LZ4_VER.tar.gz" "lz4-$LZ4_VER.tar.gz"
+          fetch "https://github.com/facebook/zstd/archive/refs/tags/v$ZSTD_VER.tar.gz" "zstd-$ZSTD_VER.tar.gz"
+          fetch "https://github.com/abseil/abseil-cpp/archive/refs/tags/$ABSL_VER.tar.gz" "abseil-$ABSL_VER.tar.gz"
+          fetch "https://github.com/protocolbuffers/protobuf/archive/refs/tags/v$PB_VER.tar.gz" "protobuf-$PB_VER.tar.gz"
+          fetch "https://github.com/protocolbuffers/protobuf/releases/download/v$PB_VER/protoc-$PB_VER-linux-x86_64.zip" "protoc-$PB_VER.zip"
+
+          if [ ! -x "$TOOLS/protoc-$PB_VER/bin/protoc" ]; then
+            mkdir -p "$TOOLS/protoc-$PB_VER"
+            unzip -q -o "protoc-$PB_VER.zip" -d "$TOOLS/protoc-$PB_VER"
+          fi
+
+          [ -d "zlib-$ZLIB_VER" ] || tar xf "zlib-$ZLIB_VER.tar.xz"
+          [ -d "brotli-$BROTLI_VER" ] || tar xf "brotli-$BROTLI_VER.tar.gz"
+          [ -d "lz4-$LZ4_VER" ] || tar xf "lz4-$LZ4_VER.tar.gz"
+          [ -d "zstd-$ZSTD_VER" ] || tar xf "zstd-$ZSTD_VER.tar.gz"
+          [ -d "abseil-cpp-$ABSL_VER" ] || tar xf "abseil-$ABSL_VER.tar.gz"
+          [ -d "protobuf-$PB_VER" ] || tar xf "protobuf-$PB_VER.tar.gz"
+
+          if [ ! -d "$WORK/termux-packages/.git" ]; then
+            git clone --depth 1 --filter=blob:none --sparse \
+              https://github.com/termux/termux-packages.git "$WORK/termux-packages"
+            git -C "$WORK/termux-packages" sparse-checkout set packages/android-tools
+          fi
+
+          # ---- 编译静态依赖 ----
+          cd "$SRC"
+
+          cmake -S "zlib-$ZLIB_VER" -B "$BUILD/zlib" "${COMMON[@]}" \
+            -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_STATIC=ON -DZLIB_BUILD_TESTING=OFF
+          cmake --build "$BUILD/zlib" -j"$(nproc)"
+          cmake --install "$BUILD/zlib"
+
+          cmake -S "brotli-$BROTLI_VER" -B "$BUILD/brotli" "${COMMON[@]}" \
+            -DBROTLI_BUILD_TOOLS=OFF -DBROTLI_DISABLE_TESTS=ON
+          cmake --build "$BUILD/brotli" -j"$(nproc)"
+          cmake --install "$BUILD/brotli"
+
+          cmake -S "lz4-$LZ4_VER/build/cmake" -B "$BUILD/lz4" "${COMMON[@]}" \
+            -DBUILD_STATIC_LIBS=ON -DLZ4_BUILD_CLI=OFF -DLZ4_BUILD_LEGACY_LZ4C=OFF
+          cmake --build "$BUILD/lz4" -j"$(nproc)"
+          cmake --install "$BUILD/lz4"
+
+          cmake -S "zstd-$ZSTD_VER/build/cmake" -B "$BUILD/zstd" "${COMMON[@]}" \
+            -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_SHARED=OFF \
+            -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF \
+            -DZSTD_ZLIB_SUPPORT=OFF -DZSTD_LZMA_SUPPORT=OFF -DZSTD_LZ4_SUPPORT=OFF
+          cmake --build "$BUILD/zstd" -j"$(nproc)"
+          cmake --install "$BUILD/zstd"
+
+          cmake -S "abseil-cpp-$ABSL_VER" -B "$BUILD/absl" "${COMMON[@]}" \
+            -DABSL_ENABLE_INSTALL=ON -DABSL_BUILD_TESTING=OFF \
+            -DABSL_PROPAGATE_CXX_STD=ON -DCMAKE_CXX_STANDARD=20
+          cmake --build "$BUILD/absl" -j"$(nproc)"
+          cmake --install "$BUILD/absl"
+
+          cmake -S "protobuf-$PB_VER" -B "$BUILD/protobuf" "${COMMON[@]}" \
+            -Dprotobuf_BUILD_TESTS=OFF \
+            -Dprotobuf_BUILD_SHARED_LIBS=OFF \
+            -Dprotobuf_BUILD_LIBUPB=OFF \
+            -Dprotobuf_ABSL_PROVIDER=package \
+            -DWITH_PROTOC="$TOOLS/protoc-$PB_VER/bin/protoc"
+          cmake --build "$BUILD/protobuf" -j"$(nproc)"
+          cmake --install "$BUILD/protobuf"
+
+          # 空 liblog.a，解决静态链接时找不到 -llog
+          printf 'int __adb_dummy_log_archive;\n' > "$TOOLS/log_stub.c"
+          "$BIN/clang" --target=aarch64-linux-android$API -c \
+            "$TOOLS/log_stub.c" -o "$TOOLS/log_stub.o"
+          "$BIN/llvm-ar" rcs "$PREFIX/lib/liblog.a" "$TOOLS/log_stub.o"
+
+          # 去掉 pc 文件里的 -lm，避免被解析成 NDK 的 libm.so
+          sed -i -E 's/[[:space:]]-lm([[:space:]]|$)/ /g; s/[[:space:]]+$//' \
+            "$PREFIX"/lib/pkgconfig/*.pc
+
+          # ---- android-tools：解包、打补丁、裁剪为只构建 adb ----
+          cd "$SRC"
+          rm -rf "android-tools-$VER"
+          tar xf "android-tools-$VER.tar.xz"
+          cd "android-tools-$VER"
+
+          # 应用 Termux 补丁，跳过会移除 Protobuf CONFIG 模式的那个
+          for p in $(find "$PATCHES" -maxdepth 1 -name '*.patch' \
+                     ! -name 'vendor_CMakeLists.txt.patch' | LC_ALL=C sort); do
+            patch -s -p1 < "$p"
+          done
+
+          # adb 复用 fastboot 里的 libzip / libutil 定义
+          awk '/^add_library\(libzip STATIC/{f=1} /^add_library\(libext4 STATIC/{f=0} f' \
+            vendor/CMakeLists.fastboot.txt > vendor/CMakeLists.adbonly.txt
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path("vendor/CMakeLists.txt")
+          s = p.read_text()
+
+          s = s.replace("pkg_check_modules(libpcre2-8 REQUIRED IMPORTED_TARGET libpcre2-8)\n", "")
+
+          old = """include(CMakeLists.sparse.txt)
+          include(CMakeLists.fastboot.txt)
+          include(CMakeLists.f2fstools.txt)
+          include(CMakeLists.mke2fs.txt)
+          include(CMakeLists.partition.txt)
+          include(CMakeLists.mkbootimg.txt)
+          include(CMakeLists.libufdt.txt)
+          include(CMakeLists.avb.txt)"""
+          assert old in s, "vendor/CMakeLists.txt 结构与预期不符"
+          s = s.replace(old, "include(CMakeLists.adbonly.txt)")
+
+          a = s.index("# Targets which should be installed")
+          b = s.index("# Install common completion files.")
+          s = s[:a] + "install(TARGETS adb DESTINATION bin)\n\n" + s[b:]
+          p.write_text(s)
+          PY
+
+          # ---- 配置并构建 adb ----
+          rm -rf "$BUILD/android-tools"
+          cmake -S . -B "$BUILD/android-tools" "${COMMON[@]}" \
+            -DANDROID_TOOLS_PATCH_VENDOR=OFF \
+            -DANDROID_TOOLS_USE_BUNDLED_FMT=ON \
+            -DANDROID_TOOLS_USE_BUNDLED_LIBUSB=ON \
+            -DANDROID_TOOLS_ADB_ENABLE_MDNS=OFF \
+            -DANDROID_TOOLS_LIBUSB_ENABLE_UDEV=OFF \
+            -DProtobuf_DIR="$PREFIX/lib/cmake/protobuf" \
+            -DProtobuf_PROTOC_EXECUTABLE="$TOOLS/protoc-$PB_VER/bin/protoc" \
+            -DPROTOBUF_PROTOC_EXECUTABLE="$TOOLS/protoc-$PB_VER/bin/protoc" \
+            -DCMAKE_C_FLAGS="-I$PREFIX/include" \
+            -DCMAKE_CXX_FLAGS="-I$PREFIX/include" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L$PREFIX/lib -static -s"
+
+          cmake --build "$BUILD/android-tools" --target adb -j"$(nproc)"
+
+          cp "$BUILD/android-tools/vendor/adb" "$WORK/adb"
+
+          echo
+          echo "OK: $WORK/adb"
+          file "$WORK/adb" || true
+          readelf -d "$WORK/adb" 2>/dev/null | head -5 || true
+          BUILD_SCRIPT_EOF
+
+          chmod +x build-adb-android.sh
+          ./build-adb-android.sh
+
+      - name: Verify artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          ADB="$RUNNER_TEMP/adb-static-android/adb"
+          file "$ADB"
+          readelf -d "$ADB" 2>/dev/null || true
+
+          if ! file "$ADB" | grep -q "statically linked"; then
+            echo "::error::adb 不是静态链接产物"
+            exit 1
+          fi
+          if readelf -d "$ADB" 2>/dev/null | grep -q "NEEDED"; then
+            echo "::error::adb 仍然包含动态库依赖"
+            exit 1
+          fi
+
+      - name: Upload adb artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: adb-static-aarch64-android
+          path: ${{ runner.temp }}/adb-static-android/adb
+          if-no-files-found: error
