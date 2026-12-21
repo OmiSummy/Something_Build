@@ -9,17 +9,9 @@ permissions:
 jobs:
   build-adb:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 20
 
     steps:
-      - name: Install host dependencies
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config patch \
-            curl xz-utils unzip file python3
-
       - name: Detect Android NDK
         shell: bash
         run: |
@@ -64,15 +56,11 @@ jobs:
       - name: Build static aarch64 adb
         shell: bash
         run: |
-          cat > build-adb-android.sh <<'BUILD_SCRIPT_EOF'
-          #!/usr/bin/env bash
           set -euo pipefail
+          : "${ANDROID_NDK_HOME:?ANDROID_NDK_HOME 未设置}"
 
-          : "${ANDROID_NDK_HOME:?请先设置 ANDROID_NDK_HOME}"
-
-          WORK="${WORK:-${RUNNER_TEMP:-$HOME}/adb-static-android}"
-          API="${API:-24}"
-
+          WORK="${RUNNER_TEMP:-$HOME}/adb-static-android"
+          API=24
           VER=37.0.1
           PB_VER=36.2
           ABSL_VER=20260817.0
@@ -89,7 +77,6 @@ jobs:
           PATCHES="$WORK/termux-packages/packages/android-tools"
           BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-          rm -rf "$PREFIX" "$BUILD"
           mkdir -p "$SRC" "$BUILD" "$TOOLS" "$PREFIX"
 
           export PATH="$TOOLS/protoc-$PB_VER/bin:$PATH"
@@ -133,56 +120,58 @@ jobs:
             -DCMAKE_MODULE_LINKER_FLAGS="-L$PREFIX/lib"
           )
 
-          fetch() { [ -f "$2" ] || curl -fL --retry 3 -o "$2" "$1"; }
-
-          # ---- 下载源码和 host protoc ----
           cd "$SRC"
 
-          fetch "https://github.com/nmeum/android-tools/releases/download/$VER/android-tools-$VER.tar.xz" "android-tools-$VER.tar.xz"
-          fetch "https://github.com/madler/zlib/releases/download/v$ZLIB_VER/zlib-$ZLIB_VER.tar.xz" "zlib-$ZLIB_VER.tar.xz"
-          fetch "https://github.com/google/brotli/archive/refs/tags/v$BROTLI_VER.tar.gz" "brotli-$BROTLI_VER.tar.gz"
-          fetch "https://github.com/lz4/lz4/archive/refs/tags/v$LZ4_VER.tar.gz" "lz4-$LZ4_VER.tar.gz"
-          fetch "https://github.com/facebook/zstd/archive/refs/tags/v$ZSTD_VER.tar.gz" "zstd-$ZSTD_VER.tar.gz"
-          fetch "https://github.com/abseil/abseil-cpp/archive/refs/tags/$ABSL_VER.tar.gz" "abseil-$ABSL_VER.tar.gz"
-          fetch "https://github.com/protocolbuffers/protobuf/archive/refs/tags/v$PB_VER.tar.gz" "protobuf-$PB_VER.tar.gz"
-          fetch "https://github.com/protocolbuffers/protobuf/releases/download/v$PB_VER/protoc-$PB_VER-linux-x86_64.zip" "protoc-$PB_VER.zip"
+          curl -fL --retry 3 -o "android-tools-$VER.tar.xz" \
+            "https://github.com/nmeum/android-tools/releases/download/$VER/android-tools-$VER.tar.xz"
+          curl -fL --retry 3 -o "zlib-$ZLIB_VER.tar.xz" \
+            "https://github.com/madler/zlib/releases/download/v$ZLIB_VER/zlib-$ZLIB_VER.tar.xz"
+          curl -fL --retry 3 -o "brotli-$BROTLI_VER.tar.gz" \
+            "https://github.com/google/brotli/archive/refs/tags/v$BROTLI_VER.tar.gz"
+          curl -fL --retry 3 -o "lz4-$LZ4_VER.tar.gz" \
+            "https://github.com/lz4/lz4/archive/refs/tags/v$LZ4_VER.tar.gz"
+          curl -fL --retry 3 -o "zstd-$ZSTD_VER.tar.gz" \
+            "https://github.com/facebook/zstd/archive/refs/tags/v$ZSTD_VER.tar.gz"
+          curl -fL --retry 3 -o "abseil-$ABSL_VER.tar.gz" \
+            "https://github.com/abseil/abseil-cpp/archive/refs/tags/$ABSL_VER.tar.gz"
+          curl -fL --retry 3 -o "protobuf-$PB_VER.tar.gz" \
+            "https://github.com/protocolbuffers/protobuf/archive/refs/tags/v$PB_VER.tar.gz"
+          curl -fL --retry 3 -o "protoc-$PB_VER.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$PB_VER/protoc-$PB_VER-linux-x86_64.zip"
 
-          if [ ! -x "$TOOLS/protoc-$PB_VER/bin/protoc" ]; then
-            mkdir -p "$TOOLS/protoc-$PB_VER"
-            unzip -q -o "protoc-$PB_VER.zip" -d "$TOOLS/protoc-$PB_VER"
-          fi
+          mkdir -p "$TOOLS/protoc-$PB_VER"
+          unzip -q -o "protoc-$PB_VER.zip" -d "$TOOLS/protoc-$PB_VER"
 
-          [ -d "zlib-$ZLIB_VER" ] || tar xf "zlib-$ZLIB_VER.tar.xz"
-          [ -d "brotli-$BROTLI_VER" ] || tar xf "brotli-$BROTLI_VER.tar.gz"
-          [ -d "lz4-$LZ4_VER" ] || tar xf "lz4-$LZ4_VER.tar.gz"
-          [ -d "zstd-$ZSTD_VER" ] || tar xf "zstd-$ZSTD_VER.tar.gz"
-          [ -d "abseil-cpp-$ABSL_VER" ] || tar xf "abseil-$ABSL_VER.tar.gz"
-          [ -d "protobuf-$PB_VER" ] || tar xf "protobuf-$PB_VER.tar.gz"
+          tar xf "zlib-$ZLIB_VER.tar.xz"
+          tar xf "brotli-$BROTLI_VER.tar.gz"
+          tar xf "lz4-$LZ4_VER.tar.gz"
+          tar xf "zstd-$ZSTD_VER.tar.gz"
+          tar xf "abseil-$ABSL_VER.tar.gz"
+          tar xf "protobuf-$PB_VER.tar.gz"
 
-          if [ ! -d "$WORK/termux-packages/.git" ]; then
-            git clone --depth 1 --filter=blob:none --sparse \
-              https://github.com/termux/termux-packages.git "$WORK/termux-packages"
-            git -C "$WORK/termux-packages" sparse-checkout set packages/android-tools
-          fi
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/termux/termux-packages.git "$WORK/termux-packages"
+          git -C "$WORK/termux-packages" sparse-checkout set packages/android-tools
 
-          # ---- 编译静态依赖 ----
-          cd "$SRC"
-
+          # zlib
           cmake -S "zlib-$ZLIB_VER" -B "$BUILD/zlib" "${COMMON[@]}" \
             -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_STATIC=ON -DZLIB_BUILD_TESTING=OFF
           cmake --build "$BUILD/zlib" -j"$(nproc)"
           cmake --install "$BUILD/zlib"
 
+          # brotli
           cmake -S "brotli-$BROTLI_VER" -B "$BUILD/brotli" "${COMMON[@]}" \
             -DBROTLI_BUILD_TOOLS=OFF -DBROTLI_DISABLE_TESTS=ON
           cmake --build "$BUILD/brotli" -j"$(nproc)"
           cmake --install "$BUILD/brotli"
 
+          # lz4
           cmake -S "lz4-$LZ4_VER/build/cmake" -B "$BUILD/lz4" "${COMMON[@]}" \
             -DBUILD_STATIC_LIBS=ON -DLZ4_BUILD_CLI=OFF -DLZ4_BUILD_LEGACY_LZ4C=OFF
           cmake --build "$BUILD/lz4" -j"$(nproc)"
           cmake --install "$BUILD/lz4"
 
+          # zstd
           cmake -S "zstd-$ZSTD_VER/build/cmake" -B "$BUILD/zstd" "${COMMON[@]}" \
             -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_SHARED=OFF \
             -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF \
@@ -190,12 +179,14 @@ jobs:
           cmake --build "$BUILD/zstd" -j"$(nproc)"
           cmake --install "$BUILD/zstd"
 
+          # abseil-cpp
           cmake -S "abseil-cpp-$ABSL_VER" -B "$BUILD/absl" "${COMMON[@]}" \
             -DABSL_ENABLE_INSTALL=ON -DABSL_BUILD_TESTING=OFF \
             -DABSL_PROPAGATE_CXX_STD=ON -DCMAKE_CXX_STANDARD=20
           cmake --build "$BUILD/absl" -j"$(nproc)"
           cmake --install "$BUILD/absl"
 
+          # protobuf
           cmake -S "protobuf-$PB_VER" -B "$BUILD/protobuf" "${COMMON[@]}" \
             -Dprotobuf_BUILD_TESTS=OFF \
             -Dprotobuf_BUILD_SHARED_LIBS=OFF \
@@ -217,17 +208,14 @@ jobs:
 
           # ---- android-tools：解包、打补丁、裁剪为只构建 adb ----
           cd "$SRC"
-          rm -rf "android-tools-$VER"
           tar xf "android-tools-$VER.tar.xz"
           cd "android-tools-$VER"
 
-          # 应用 Termux 补丁，跳过会移除 Protobuf CONFIG 模式的那个
           for p in $(find "$PATCHES" -maxdepth 1 -name '*.patch' \
                      ! -name 'vendor_CMakeLists.txt.patch' | LC_ALL=C sort); do
             patch -s -p1 < "$p"
           done
 
-          # adb 复用 fastboot 里的 libzip / libutil 定义
           awk '/^add_library\(libzip STATIC/{f=1} /^add_library\(libext4 STATIC/{f=0} f' \
             vendor/CMakeLists.fastboot.txt > vendor/CMakeLists.adbonly.txt
 
@@ -256,8 +244,6 @@ jobs:
           p.write_text(s)
           PY
 
-          # ---- 配置并构建 adb ----
-          rm -rf "$BUILD/android-tools"
           cmake -S . -B "$BUILD/android-tools" "${COMMON[@]}" \
             -DANDROID_TOOLS_PATCH_VENDOR=OFF \
             -DANDROID_TOOLS_USE_BUNDLED_FMT=ON \
@@ -277,12 +263,8 @@ jobs:
 
           echo
           echo "OK: $WORK/adb"
-          file "$WORK/adb" || true
-          readelf -d "$WORK/adb" 2>/dev/null | head -5 || true
-          BUILD_SCRIPT_EOF
-
-          chmod +x build-adb-android.sh
-          ./build-adb-android.sh
+          file "$WORK/adb"
+          readelf -d "$WORK/adb" 2>/dev/null || true
 
       - name: Verify artifact
         shell: bash
