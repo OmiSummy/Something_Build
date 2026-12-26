@@ -10,6 +10,16 @@ jobs:
     steps:
     - name: Something
       run: |
+        # 新增：版本号取 termux-app 最新正式 Release（如 v0.118.3）
+        APP_TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+            https://github.com/termux/termux-app/releases/latest | sed 's#.*/tag/##')
+        case "$APP_TAG" in
+          v*) ;;
+          *) echo "获取最新 Release 失败: '$APP_TAG'" >&2; exit 1 ;;
+        esac
+        export TERMUX_APP_VERSION_NAME="${APP_TAG#v}"
+        export TERMUX_APK_VERSION_TAG="$APP_TAG"
+
         git clone --depth 1 --single-branch https://github.com/termux/termux-app.git
         cd termux-app
         sed -i '/downloadBootstrap("arm"/d; /downloadBootstrap("i686"/d; /downloadBootstrap("x86_64"/d' app/build.gradle
@@ -20,6 +30,27 @@ jobs:
         sed -i '/signingConfig signingConfigs\.debug/i\            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"' app/build.gradle
         sed -i '/signingConfig signingConfigs\.debug/i\            debuggable false' app/build.gradle
         sed -n '/buildTypes {/,/^    }/p' app/build.gradle
+
+        # 新增：自动换用 termux-packages 最新 bootstrap（版本号 + aarch64 sha256）
+        BOOTSTRAP_TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+            https://github.com/termux/termux-packages/releases/latest | sed 's#.*/tag/##')
+        BOOTSTRAP_TAG="${BOOTSTRAP_TAG//%2B/+}"
+        BOOTSTRAP_TAG="${BOOTSTRAP_TAG//%2b/+}"
+        case "$BOOTSTRAP_TAG" in
+          bootstrap-*) ;;
+          *) echo "获取最新 bootstrap 失败: '$BOOTSTRAP_TAG'" >&2; exit 1 ;;
+        esac
+        BOOTSTRAP_VERSION="${BOOTSTRAP_TAG#bootstrap-}"
+        BOOTSTRAP_VERSION_URL="${BOOTSTRAP_VERSION//+/%2B}"
+
+        curl -fL --retry 3 -o app/src/main/cpp/bootstrap-aarch64.zip \
+            "https://github.com/termux/termux-packages/releases/download/bootstrap-${BOOTSTRAP_VERSION_URL}/bootstrap-aarch64.zip"
+        BOOTSTRAP_SHA=$(sha256sum app/src/main/cpp/bootstrap-aarch64.zip | awk '{print $1}')
+        echo ">>> bootstrap: $BOOTSTRAP_VERSION (aarch64 sha256: $BOOTSTRAP_SHA)"
+
+        sed -i "0,/^[[:space:]]*def version[[:space:]]*=/s#^\([[:space:]]*\)def version[[:space:]]*=.*#\1def version = \"${BOOTSTRAP_VERSION_URL}\"#" app/build.gradle
+        sed -i "0,/downloadBootstrap(\"aarch64\"/s#^\([[:space:]]*\)downloadBootstrap(\"aarch64\".*#\1downloadBootstrap(\"aarch64\", \"${BOOTSTRAP_SHA}\", version)#" app/build.gradle
+
         ./gradlew downloadBootstraps
         ./gradlew assembleDebug
     - uses: actions/upload-artifact@v7
