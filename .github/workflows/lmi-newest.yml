@@ -1,0 +1,63 @@
+name: lmi-newest
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Something
+      run: |
+        sudo apt update
+        sudo apt install -y git curl wget build-essential bc bison flex libssl-dev libelf-dev libncurses-dev cpio zip unzip python3 python-is-python3 perl kmod lz4 zstd rsync
+        mkdir -p ~/toolchains
+        git clone --depth 1 -b android12-release --filter=blob:none --sparse https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 ~/toolchains/aosp-clang
+        git -C ~/toolchains/aosp-clang sparse-checkout set clang-r416183b
+        git clone --depth 1 -b master https://android.googlesource.com/platform/prebuilts/gas/linux-x86 ~/toolchains/gas
+        export PATH="$HOME/toolchains/gas:$HOME/toolchains/aosp-clang/clang-r416183b/bin:$PATH"
+        export LD_LIBRARY_PATH="$HOME/toolchains/aosp-clang/clang-r416183b/lib64:$LD_LIBRARY_PATH"
+        command -v clang ld.lld aarch64-linux-gnu-as
+        git clone --depth 1 --single-branch -b 16.0-lmi https://github.com/crdroidandroid/android_kernel_xiaomi_sm8250.git ~/android_kernel_xiaomi_sm8250
+        cd ~/android_kernel_xiaomi_sm8250
+        rmdir KernelSU-Next 2>/dev/null || true
+        curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s legacy
+        test -f KernelSU-Next/kernel/Kconfig && echo KSU-OK
+        export KBUILD_BUILD_USER=builder
+        export KBUILD_BUILD_HOST=linux
+        export MAKE_ARGS="ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-"
+        make -j"$(nproc)" $MAKE_ARGS lmi_defconfig
+        perl -0pi -e 's/(\{\n\tstruct pid_namespace \*pid_ns = task_active_pid_ns\(current\);)/\{\n\textern int ksu_handle_sys_reboot(int, int, unsigned int, void __user **);\n\tksu_handle_sys_reboot(magic1, magic2, cmd, \&arg);\n\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);/' kernel/reboot.c
+        grep -n -A5 'SYSCALL_DEFINE4(reboot' kernel/reboot.c
+        scripts/config --file out/.config -d KSU_SYSCALL_TABLE_HOOK -d KSU_KPROBES_HOOK -d KPROBE_EVENTS -d KRETPROBES -d KPROBES -d BUILD_ARM64_UNCOMPRESSED_KERNEL -e KSU_MANUAL_HOOK -e KSU -e BUILD_ARM64_KERNEL_COMPRESSION_GZIP
+        scripts/config --file out/.config -e CRYPTO_ZSTD
+        make -j"$(nproc)" $MAKE_ARGS olddefconfig
+        grep -E '^(# )?CONFIG_(KSU|KSU_MANUAL_HOOK|KSU_SYSCALL_TABLE_HOOK|KSU_KPROBES_HOOK|KPROBES|ZRAM_DEF_COMP|BUILD_ARM64_KERNEL_COMPRESSION_GZIP)[ =]' out/.config
+        grep -E '^CONFIG_CRYPTO_ZSTD=' out/.config
+        set -o pipefail
+        make -j"$(nproc)" $MAKE_ARGS 2>&1 | tee build.log
+        grep -m1 'Hook mode' build.log
+        find out/arch/arm64/boot/dts/vendor/qcom -name '*.dtb' -exec cat {} + > out/arch/arm64/boot/dtb
+        cat out/include/config/kernel.release
+        ls -lh out/arch/arm64/boot/Image.gz out/arch/arm64/boot/dtb out/arch/arm64/boot/dtbo.img
+        git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ~/AnyKernel3
+        cd ~/AnyKernel3
+        cp ~/android_kernel_xiaomi_sm8250/out/arch/arm64/boot/Image.gz .
+        cp ~/android_kernel_xiaomi_sm8250/out/arch/arm64/boot/dtb .
+        cp ~/android_kernel_xiaomi_sm8250/out/arch/arm64/boot/dtbo.img .
+        sed -i 's/^kernel.string=.*/kernel.string=crDroid-sm8250-lmi by builder/' anykernel.sh
+        sed -i 's/^device.name1=.*/device.name1=lmi/' anykernel.sh
+        sed -i '/^device.name[2-9]=/d' anykernel.sh
+        sed -i 's|^BLOCK=.*|BLOCK=boot;|' anykernel.sh
+        sed -i 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' anykernel.sh
+        sed -i '/^# init.rc$/,/^append_file fstab.tuna/d' anykernel.sh
+        rm -f ~/lmi-crDroid-kernel.zip
+        zip -r9 ~/lmi-crDroid-kernel.zip . -x '.git/*' '.github/*' '*.zip'
+        unzip -l ~/lmi-crDroid-kernel.zip
+        ls -lh ~/lmi-crDroid-kernel.zip
+    - uses: actions/upload-artifact@v7
+      with:
+        name: My_Kernel
+        path: |
+          /home/runner/lmi-crDroid-kernel.zip
